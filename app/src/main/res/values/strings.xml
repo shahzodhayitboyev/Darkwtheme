@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Dark wTheme</string>
+    <string name="edge_gesture_desc">Boshqa ilova ichida turganda pastdagi chiziqchadan ushlab ekran chetiga olib borilsa, ilovani suzuvchi pufakchaga aylantiradi. Faqat ochilgan oyna nomini o\'qiydi, ekrandagi matnlarni o\'qimaydi.</string>
 </resources>

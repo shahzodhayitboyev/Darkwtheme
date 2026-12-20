@@ -12,26 +12,33 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.hypot
 
 /**
  * Suzuvchi ilova pufakchalari (bir vaqtda 5 tagacha).
- * - Chekkaga tortilsa kichrayadi.
- * - Yanada chekkaga tortilsa ekran chetiga yopishib, kichik va xira bo'lib qoladi.
- * - Bosilsa ilova ochiladi (erkin oynalar yoqilgan telefonlarda kichik oynada).
- * - Pastdagi "✕" ga tashlansa yopiladi.
+ *
+ * - Yig'ilgan holat: ekranda faqat BITTA "bosh" pufakcha turadi (ustida pufakchalar soni).
+ * - Bosh pufakcha bosilsa, 5 tagacha ilova bitta gorizontal qatorda ochiladi.
+ *   Qatorning chetida yig'ish uchun strelka (‹ / ›) bor.
+ * - Qatordagi ilova bosilsa ochiladi (erkin oynalar yoqilgan telefonlarda kichik oynada),
+ *   bosib turilsa pufakchalardan olib tashlanadi, qator o'zi surilsa joyi o'zgaradi.
+ * - Bosh pufakcha chekkaga tortilsa kichrayib, xira bo'lib chetga yopishadi.
+ * - Bosh pufakcha pastdagi "✕" ga tashlansa hamma pufakchalar yopiladi.
  */
 class BubbleService : Service() {
 
@@ -46,15 +53,26 @@ class BubbleService : Service() {
         private const val NOTIF_ID = 41
     }
 
-    private class Bubble(val pkg: String, val view: FrameLayout, val lp: WindowManager.LayoutParams) {
-        var docked = false
-        var anim: ValueAnimator? = null
-    }
-
     private lateinit var wm: WindowManager
     private lateinit var prefs: LauncherPrefs
-    private val bubbles = LinkedHashMap<String, Bubble>()
 
+    // ---- yig'ilgan bosh pufakcha ----
+    private var head: FrameLayout? = null
+    private var headLp: WindowManager.LayoutParams? = null
+    private var headBadge: TextView? = null
+    private var headIcon: ImageView? = null
+    private var headDocked = false
+    private var headAnim: ValueAnimator? = null
+
+    // ---- ochilgan gorizontal qator ----
+    private var bar: LinearLayout? = null
+    private var barLp: WindowManager.LayoutParams? = null
+    private var barPkgs: List<String> = emptyList()
+    private var expanded = false
+    private var onRight = true
+    private var lastY = -1
+
+    // ---- "✕" nishoni ----
     private var trash: FrameLayout? = null
     private var trashLp: WindowManager.LayoutParams? = null
     private var trashHot = false
@@ -129,65 +147,119 @@ class BubbleService : Service() {
 
     private fun overlayType() = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
-    private fun sync() {
-        val want = prefs.bubbles
-        bubbles.keys.filter { it !in want }.forEach { dropView(it) }
-        want.forEach { if (it !in bubbles) addBubbleView(it) }
+    private fun icon(pkg: String) = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+
+    private fun circleBg(alpha: Int = 235) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.argb(alpha, 21, 21, 21))
+        setStroke(dp(1), Color.argb(60, 255, 255, 255))
     }
 
-    private fun dropView(pkg: String) {
-        bubbles.remove(pkg)?.let { b ->
-            b.anim?.cancel()
-            runCatching { wm.removeView(b.view) }
+    // ------------------------------------------------------------------
+    //  Holatni ro'yxat bilan moslashtirish
+    // ------------------------------------------------------------------
+    private fun sync() {
+        val want = prefs.bubbles.filter { icon(it) != null }
+        if (want.isEmpty()) {
+            removeAllViews()
+            stopSelf()
+            return
+        }
+        if (expanded) {
+            if (want != barPkgs) rebuildBar()
+        } else {
+            ensureHead()
+            updateHead()
         }
     }
 
     private fun removeBubble(pkg: String) {
         prefs.bubbles = prefs.bubbles - pkg
-        dropView(pkg)
-        if (bubbles.isEmpty()) stopSelf()
+        if (prefs.bubbles.isEmpty()) {
+            removeAllViews()
+            stopSelf()
+        } else {
+            rebuildBar()
+        }
     }
 
     private fun removeAllViews() {
-        bubbles.keys.toList().forEach { dropView(it) }
+        removeHead()
+        removeBar()
         hideTrash()
+        expanded = false
     }
 
     // ------------------------------------------------------------------
-    private fun addBubbleView(pkg: String) {
-        val icon = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull() ?: return
+    //  YIG'ILGAN HOLAT: bitta bosh pufakcha
+    // ------------------------------------------------------------------
+    private fun ensureHead() {
+        if (head != null) return
         val size = dp(BASE_DP)
-
         val root = FrameLayout(this)
-        root.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.argb(235, 21, 21, 21))
-            setStroke(dp(1), Color.argb(60, 255, 255, 255))
-        }
+        root.background = circleBg()
         root.elevation = dp(6).toFloat()
+
         val iv = ImageView(this).apply {
-            setImageDrawable(icon)
             val p = dp(10)
             setPadding(p, p, p, p)
         }
         root.addView(iv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
+        val badge = TextView(this).apply {
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.BLACK)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+            }
+        }
+        root.addView(
+            badge,
+            FrameLayout.LayoutParams(dp(18), dp(18), Gravity.BOTTOM or Gravity.END),
+        )
+
         val (w, h) = screenSize()
+        val startRight = onRight
         val lp = WindowManager.LayoutParams(
             size, size, overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = w - size - dp(8)
-            y = (dp(140) + bubbles.size * (size + dp(12))).coerceAtMost(h - size - dp(80))
+            x = if (startRight) w - size - dp(8) else dp(8)
+            y = (if (lastY >= 0) lastY else dp(160)).coerceIn(0, h - size)
         }
-        val b = Bubble(pkg, root, lp)
-        attachTouch(b)
-        if (runCatching { wm.addView(root, lp) }.isSuccess) bubbles[pkg] = b
+        headIcon = iv
+        headBadge = badge
+        headLp = lp
+        head = root
+        headDocked = false
+        attachHeadTouch(root, lp)
+        if (runCatching { wm.addView(root, lp) }.isFailure) {
+            head = null
+            headLp = null
+        }
     }
 
-    private fun attachTouch(b: Bubble) {
+    private fun updateHead() {
+        val list = prefs.bubbles
+        headIcon?.setImageDrawable(list.firstNotNullOfOrNull { icon(it) })
+        headBadge?.text = list.size.toString()
+    }
+
+    private fun removeHead() {
+        headAnim?.cancel()
+        head?.let { runCatching { wm.removeView(it) } }
+        head = null
+        headLp = null
+        headBadge = null
+        headIcon = null
+    }
+
+    private fun attachHeadTouch(view: View, lp: WindowManager.LayoutParams) {
         var downX = 0f
         var downY = 0f
         var startX = 0
@@ -196,13 +268,13 @@ class BubbleService : Service() {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         val size = dp(BASE_DP)
 
-        b.view.setOnTouchListener { _, e ->
+        view.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY
-                    startX = b.lp.x; startY = b.lp.y
+                    startX = lp.x; startY = lp.y
                     moved = false
-                    b.anim?.cancel()
+                    headAnim?.cancel()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX
@@ -213,22 +285,27 @@ class BubbleService : Service() {
                     }
                     if (moved) {
                         val (w, h) = screenSize()
-                        b.lp.x = (startX + dx).toInt().coerceIn(-dp(30), w - size + dp(30))
-                        b.lp.y = (startY + dy).toInt().coerceIn(0, h - size)
-                        b.docked = false
-                        applyVisual(b)
-                        runCatching { wm.updateViewLayout(b.view, b.lp) }
-                        setTrashHot(overTrash(b))
+                        lp.x = (startX + dx).toInt().coerceIn(-dp(30), w - size + dp(30))
+                        lp.y = (startY + dy).toInt().coerceIn(0, h - size)
+                        headDocked = false
+                        applyHeadVisual(view, lp)
+                        runCatching { wm.updateViewLayout(view, lp) }
+                        setTrashHot(overTrash(lp))
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (moved) {
-                        val over = overTrash(b) && e.actionMasked == MotionEvent.ACTION_UP
+                        val over = overTrash(lp) && e.actionMasked == MotionEvent.ACTION_UP
                         hideTrash()
-                        if (over) removeBubble(b.pkg) else settle(b)
+                        if (over) {
+                            prefs.bubbles = emptyList()
+                            removeAllViews()
+                            stopSelf()
+                        } else {
+                            settleHead(view, lp)
+                        }
                     } else if (e.actionMasked == MotionEvent.ACTION_UP) {
-                        openApp(b.pkg)
-                        if (b.docked) undock(b)
+                        expand()
                     }
                 }
             }
@@ -237,60 +314,267 @@ class BubbleService : Service() {
     }
 
     /** Chekkaga yaqinlashgan sari kichrayadi va xiralashadi. */
-    private fun applyVisual(b: Bubble) {
+    private fun applyHeadVisual(view: View, lp: WindowManager.LayoutParams) {
         val (w, _) = screenSize()
         val size = dp(BASE_DP)
-        val d = minOf(b.lp.x, w - (b.lp.x + size))
+        val d = minOf(lp.x, w - (lp.x + size))
         val far = dp(110)
         val near = dp(40)
-        val (s, a) = when {
-            d >= far -> 1f to 1f
+        val s: Float
+        val a: Float
+        when {
+            d >= far -> { s = 1f; a = 1f }
             d >= near -> {
                 val t = (d - near).toFloat() / (far - near)
-                (0.75f + 0.25f * t) to (0.9f + 0.1f * t)
+                s = 0.75f + 0.25f * t
+                a = 0.9f + 0.1f * t
             }
-            else -> 0.5f to 0.5f
+            else -> { s = 0.5f; a = 0.5f }
         }
-        b.view.scaleX = s
-        b.view.scaleY = s
-        b.view.alpha = a
+        view.scaleX = s
+        view.scaleY = s
+        view.alpha = a
     }
 
-    /** Qo'yib yuborilganda: juda chekkada bo'lsa ekran chetiga yopishadi. */
-    private fun settle(b: Bubble) {
+    private fun settleHead(view: View, lp: WindowManager.LayoutParams) {
         val (w, _) = screenSize()
         val size = dp(BASE_DP)
-        val left = b.lp.x
-        val right = w - (b.lp.x + size)
+        val left = lp.x
+        val right = w - (lp.x + size)
+        lastY = lp.y
+        onRight = left > right
         if (minOf(left, right) < dp(40)) {
-            b.docked = true
+            headDocked = true
             val target = if (left <= right) -dp(20) else w - size + dp(20)
-            animateX(b, target)
-            b.view.animate().scaleX(0.5f).scaleY(0.5f).alpha(0.5f).setDuration(180).start()
+            animateHeadX(view, lp, target)
+            view.animate().scaleX(0.5f).scaleY(0.5f).alpha(0.5f).setDuration(180).start()
         } else {
-            b.docked = false
-            applyVisual(b)
+            headDocked = false
+            applyHeadVisual(view, lp)
         }
     }
 
-    private fun undock(b: Bubble) {
-        val (w, _) = screenSize()
-        val size = dp(BASE_DP)
-        val target = if (b.lp.x < w / 2) dp(8) else w - size - dp(8)
-        b.docked = false
-        animateX(b, target)
-        b.view.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(180).start()
-    }
-
-    private fun animateX(b: Bubble, target: Int) {
-        b.anim?.cancel()
-        b.anim = ValueAnimator.ofInt(b.lp.x, target).apply {
+    private fun animateHeadX(view: View, lp: WindowManager.LayoutParams, target: Int) {
+        headAnim?.cancel()
+        headAnim = ValueAnimator.ofInt(lp.x, target).apply {
             duration = 180
             addUpdateListener {
-                b.lp.x = it.animatedValue as Int
-                runCatching { wm.updateViewLayout(b.view, b.lp) }
+                lp.x = it.animatedValue as Int
+                runCatching { wm.updateViewLayout(view, lp) }
             }
             start()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  OCHILGAN HOLAT: gorizontal qator + yig'ish strelkasi
+    // ------------------------------------------------------------------
+    private fun expand() {
+        val lp = headLp ?: return
+        val (w, _) = screenSize()
+        val size = dp(BASE_DP)
+        onRight = (lp.x + size / 2) > w / 2
+        lastY = lp.y
+        removeHead()
+        expanded = true
+        buildBar()
+    }
+
+    private fun collapse() {
+        barLp?.let { lastY = it.y }
+        removeBar()
+        expanded = false
+        ensureHead()
+        updateHead()
+    }
+
+    private fun rebuildBar() {
+        barLp?.let { lastY = it.y }
+        removeBar()
+        buildBar()
+    }
+
+    private fun removeBar() {
+        bar?.let { runCatching { wm.removeView(it) } }
+        bar = null
+        barLp = null
+        barPkgs = emptyList()
+    }
+
+    private fun buildBar() {
+        val pkgs = prefs.bubbles.filter { icon(it) != null }
+        if (pkgs.isEmpty()) {
+            removeAllViews()
+            stopSelf()
+            return
+        }
+        val (w, h) = screenSize()
+        val gap = dp(6)
+        val pad = dp(6)
+        val margin = dp(6)
+        val count = pkgs.size + 1 // + strelka tugmasi
+        val maxItem = (w - margin * 2 - pad * 2 - gap * (count - 1)) / count
+        val item = minOf(dp(52), maxItem)
+        val barW = pad * 2 + item * count + gap * (count - 1)
+        val barH = item + pad * 2
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = barH / 2f
+                setColor(Color.argb(235, 21, 21, 21))
+                setStroke(dp(1), Color.argb(60, 255, 255, 255))
+            }
+            elevation = dp(6).toFloat()
+        }
+
+        fun add(v: View) {
+            val p = LinearLayout.LayoutParams(item, item)
+            if (row.childCount > 0) p.marginStart = gap
+            row.addView(v, p)
+        }
+
+        val arrow = makeArrow(onRight)
+        if (!onRight) add(arrow)
+        pkgs.forEach { add(makeItem(it)) }
+        if (onRight) add(arrow)
+
+        val lp = WindowManager.LayoutParams(
+            barW, barH, overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = if (onRight) w - barW - margin else margin
+            y = (if (lastY >= 0) lastY else dp(160)).coerceIn(0, h - barH)
+        }
+
+        bar = row
+        barLp = lp
+        barPkgs = pkgs
+        attachBarTouch(row, lp, pkgs, arrow)
+        if (runCatching { wm.addView(row, lp) }.isFailure) {
+            bar = null
+            barLp = null
+            barPkgs = emptyList()
+        }
+    }
+
+    private fun makeItem(pkg: String): View {
+        val root = FrameLayout(this)
+        root.background = circleBg()
+        val iv = ImageView(this).apply {
+            setImageDrawable(icon(pkg))
+            val p = dp(8)
+            setPadding(p, p, p, p)
+        }
+        root.addView(iv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        return root
+    }
+
+    private fun makeArrow(right: Boolean): View {
+        val root = FrameLayout(this)
+        root.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.argb(255, 55, 55, 55))
+            setStroke(dp(1), Color.argb(90, 255, 255, 255))
+        }
+        val tv = TextView(this).apply {
+            text = if (right) "›" else "‹"
+            setTextColor(Color.WHITE)
+            textSize = 28f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        }
+        root.addView(tv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        return root
+    }
+
+    private fun attachBarTouch(row: LinearLayout, lp: WindowManager.LayoutParams, pkgs: List<String>, arrow: View) {
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        var longFired = false
+        var pressedPkg: String? = null
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+
+        fun hit(x: Float): View? {
+            for (i in 0 until row.childCount) {
+                val c = row.getChildAt(i)
+                if (x >= c.left - dp(3) && x <= c.right + dp(3)) return c
+            }
+            return null
+        }
+
+        fun pkgOf(v: View?): String? {
+            if (v == null || v === arrow) return null
+            val idx = row.indexOfChild(v)
+            val offset = if (!onRight) 1 else 0 // chap tomonda strelka birinchi
+            return pkgs.getOrNull(idx - offset)
+        }
+
+        val longPress = Runnable {
+            val p = pressedPkg ?: return@Runnable
+            if (!moved) {
+                longFired = true
+                Toast.makeText(this, "Pufakcha olib tashlandi", Toast.LENGTH_SHORT).show()
+                removeBubble(p)
+            }
+        }
+
+        row.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY
+                    startX = lp.x; startY = lp.y
+                    moved = false
+                    longFired = false
+                    pressedPkg = pkgOf(hit(e.x))
+                    if (pressedPkg != null) row.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong() + 200L)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (!moved && hypot(dx, dy) > slop) {
+                        moved = true
+                        row.removeCallbacks(longPress)
+                    }
+                    if (moved && !longFired) {
+                        val (w, h) = screenSize()
+                        lp.x = (startX + dx).toInt().coerceIn(0, (w - lp.width).coerceAtLeast(0))
+                        lp.y = (startY + dy).toInt().coerceIn(0, (h - lp.height).coerceAtLeast(0))
+                        runCatching { wm.updateViewLayout(row, lp) }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    row.removeCallbacks(longPress)
+                    if (moved) {
+                        // Qator qaysi tomonga yaqin bo'lsa, strelka va yig'ilish tomoni shu bo'ladi
+                        val (w, _) = screenSize()
+                        val newRight = (lp.x + lp.width / 2) > w / 2
+                        lastY = lp.y
+                        if (newRight != onRight) {
+                            onRight = newRight
+                            rebuildBar()
+                        }
+                    } else if (!longFired) {
+                        val v = hit(e.x)
+                        when {
+                            v == null -> Unit
+                            v === arrow -> collapse()
+                            else -> pkgOf(v)?.let { openApp(it) }
+                        }
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> row.removeCallbacks(longPress)
+            }
+            true
         }
     }
 
@@ -305,7 +589,7 @@ class BubbleService : Service() {
     }
 
     // ------------------------------------------------------------------
-    //  "✕" (olib tashlash) nishoni
+    //  "✕" (hammasini yopish) nishoni — faqat bosh pufakcha uchun
     // ------------------------------------------------------------------
     private fun showTrash() {
         if (trash != null) return
@@ -351,12 +635,12 @@ class BubbleService : Service() {
         trashHot = false
     }
 
-    private fun overTrash(b: Bubble): Boolean {
+    private fun overTrash(lp: WindowManager.LayoutParams): Boolean {
         val t = trashLp ?: return false
         val bs = dp(BASE_DP)
         val ts = dp(64)
-        val bx = b.lp.x + bs / 2
-        val by = b.lp.y + bs / 2
+        val bx = lp.x + bs / 2
+        val by = lp.y + bs / 2
         val tx = t.x + ts / 2
         val ty = t.y + ts / 2
         return hypot((bx - tx).toFloat(), (by - ty).toFloat()) < dp(80)

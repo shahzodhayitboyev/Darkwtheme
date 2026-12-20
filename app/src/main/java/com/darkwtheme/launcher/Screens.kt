@@ -104,6 +104,22 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlinx.coroutines.delay
+import kotlin.math.ceil
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import kotlin.math.roundToInt
 
 private val ReadableShadow = Shadow(Color.Black.copy(alpha = 0.85f), Offset(0f, 2f), 12f)
 private val MonoFilter = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
@@ -187,82 +203,394 @@ fun LauncherRoot(vm: LauncherViewModel) {
 /* ------------------------------------------------------------------ */
 /*  HOME                                                               */
 /* ------------------------------------------------------------------ */
+private val HomeCellH = 84.dp
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HomeScreen(vm: LauncherViewModel) {
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val favApps = remember(vm.apps, vm.favorites) {
         vm.favorites.mapNotNull { pkg -> vm.apps.firstOrNull { it.packageName == pkg } }
     }
     var clockDown by remember { mutableStateOf(false) }
-    // Soat o'chirilgan bo'lsa, joylashuv ahamiyatsiz: sevimlilar pastda turadi
-    val pos = if (vm.showClock) vm.clockPos else 0
+    var clockH by remember { mutableStateOf(0) }
+    val clockOn = vm.showClock
+    // Soat o'chirilgan bo'lsa, joylashuv ahamiyatsiz
+    val pos = if (clockOn) vm.clockPos else 0
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val rootH = constraints.maxHeight
-        val favMaxH = maxHeight * 0.45f
-
-        val clockBlock: @Composable () -> Unit = {
-            MovableClock(vm, rootH) { clockDown = it }
-        }
-        val favBlock: @Composable () -> Unit = { FavoritesCard(vm, favApps, favMaxH) }
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectTapGestures(onLongPress = {
-                        // Soatni bosib turib surish soat joyini o'zgartiradi, sozlamalar ochilmaydi
-                        if (!clockDown) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            vm.openSettings()
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(onLongPress = {
+                    // Soatni bosib turib surish soat joyini o'zgartiradi, sozlamalar ochilmaydi
+                    if (!clockDown) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        vm.openSettings()
+                    }
+                })
+            }
+            .pointerInput(Unit) {
+                var total = 0f
+                var opened = false
+                detectVerticalDragGestures(
+                    onDragStart = { total = 0f; opened = false },
+                    onDragEnd = { total = 0f; opened = false },
+                    onDragCancel = { total = 0f; opened = false },
+                    onVerticalDrag = { change, dy ->
+                        total += dy
+                        if (!opened && total < -70f) {
+                            opened = true
+                            change.consume()
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            vm.screen = Screen.DRAWER
                         }
-                    })
+                    },
+                )
+            }
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        val cellHpx = with(density) { HomeCellH.toPx() }
+        val cellWpx = constraints.maxWidth / HOME_COLS.toFloat()
+        val cellWdp = with(density) { cellWpx.toDp() }
+        val widthPx = constraints.maxWidth.toFloat()
+        val bottomH = 28.dp + 8.dp + 44.dp + 6.dp
+        val pagerH = (maxHeight - bottomH).coerceAtLeast(HomeCellH)
+        val rows = (with(density) { pagerH.toPx() } / cellHpx).toInt().coerceAtLeast(1)
+
+        // Soat 0-sahifada bir necha qatorni egallaydi
+        val clockRows = if (clockOn) {
+            (if (clockH > 0) ceil(clockH / cellHpx).toInt() else 4).coerceIn(0, rows)
+        } else 0
+        val clockTop = when (pos) {
+            0 -> 0
+            1 -> (rows - clockRows) / 2
+            else -> rows - clockRows
+        }.coerceAtLeast(0)
+        val blocked = remember(clockRows, clockTop) {
+            (clockTop until clockTop + clockRows)
+                .flatMap { r -> (0 until HOME_COLS).map { c -> r * HOME_COLS + c } }
+                .toSet()
+        }
+
+        val favKeys = favApps.map { it.packageName }
+        val computed = remember(favKeys, vm.homePos, rows, blocked, vm.homePages) {
+            computeHomeLayout(favKeys, vm.homePos, rows, blocked, vm.homePages)
+        }
+        val layout = computed.first
+        val pages = computed.second
+        LaunchedEffect(layout, pages) {
+            if (vm.apps.isNotEmpty() &&
+                (vm.homePos.filterKeys { it in layout } != layout || vm.homePages != pages)
+            ) vm.setHomeLayout(layout, pages)
+        }
+        val slotApps = remember(layout, favApps) {
+            val byPkg = favApps.associateBy { it.packageName }
+            layout.entries.mapNotNull { (k, v) -> byPkg[k]?.let { v to it } }.toMap()
+        }
+
+        val pagerState = rememberPagerState(pageCount = { pages })
+        var dragApp by remember { mutableStateOf<AppEntry?>(null) }
+        var dragPos by remember { mutableStateOf(Offset.Zero) }
+        var goTo by remember { mutableStateOf(-1) }
+
+        val slotsState = rememberUpdatedState(slotApps)
+        val rowsState = rememberUpdatedState(rows)
+        val cellWState = rememberUpdatedState(cellWpx)
+        val pagesState = rememberUpdatedState(pages)
+        val dropState = rememberUpdatedState<(AppEntry, Offset, Int) -> Unit> { app, p, page ->
+            val removeH = with(density) { 72.dp.toPx() }
+            if (p.y < removeH) {
+                vm.toggleFavorite(app.packageName)
+            } else if (p.x >= 0f && p.y >= 0f) {
+                val col = (p.x / cellWpx).toInt()
+                val row = (p.y / cellHpx).toInt()
+                val slot = row * HOME_COLS + col
+                if (col < HOME_COLS && row < rows && !(page == 0 && slot in blocked)) {
+                    vm.moveHome(app.packageName, page * PAGE_MUL + slot, layout, pages)
                 }
-                .pointerInput(Unit) {
-                    var total = 0f
-                    var opened = false
-                    detectVerticalDragGestures(
-                        onDragStart = { total = 0f; opened = false },
-                        onDragEnd = { total = 0f; opened = false },
-                        onDragCancel = { total = 0f; opened = false },
-                        onVerticalDrag = { change, dy ->
-                            total += dy
-                            if (!opened && total < -70f) {
-                                opened = true
-                                change.consume()
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                vm.screen = Screen.DRAWER
+            }
+        }
+
+        // Yangi sahifa qo'shilgach unga o'tish
+        LaunchedEffect(goTo, pages) {
+            if (goTo in 0 until pages) {
+                pagerState.animateScrollToPage(goTo)
+                goTo = -1
+            }
+        }
+
+        // Ilova ekran chetida ushlab turilsa: keyingi sahifaga o'tadi (oxirgisida yangi sahifa ochadi)
+        val edgePx = with(density) { 36.dp.toPx() }
+        val edge = when {
+            dragApp == null -> 0
+            dragPos.x < edgePx -> -1
+            dragPos.x > widthPx - edgePx -> 1
+            else -> 0
+        }
+        LaunchedEffect(edge) {
+            if (edge != 0) {
+                while (true) {
+                    delay(650)
+                    val cur = pagerState.currentPage
+                    val total = pagesState.value
+                    if (edge > 0 && cur >= total - 1) {
+                        if (slotsState.value.keys.any { it / PAGE_MUL == cur }) vm.addHomePage(total)
+                    } else if (cur + edge in 0 until total) {
+                        pagerState.animateScrollToPage(cur + edge)
+                    }
+                    delay(500)
+                }
+            }
+        }
+
+        Column(Modifier.fillMaxSize()) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(pagerH)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            if (pagerState.isScrollInProgress) return@awaitEachGesture
+                            val page = pagerState.currentPage
+                            val cw = cellWState.value
+                            val col = (down.position.x / cw).toInt()
+                            val row = (down.position.y / cellHpx).toInt()
+                            if (down.position.x < 0f || down.position.y < 0f ||
+                                col >= HOME_COLS || row >= rowsState.value
+                            ) return@awaitEachGesture
+                            val startApp = slotsState.value[page * PAGE_MUL + row * HOME_COLS + col]
+                                ?: return@awaitEachGesture
+                            down.consume()
+
+                            val slop = viewConfiguration.touchSlop
+                            var outcome = 0 // 1 = bosildi, 2 = surildi
+                            val timedOut = withTimeoutOrNull<Unit>(viewConfiguration.longPressTimeoutMillis) {
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                    val c = ev.changes.firstOrNull { it.id == down.id }
+                                    if (c == null) {
+                                        outcome = 2
+                                        return@withTimeoutOrNull
+                                    }
+                                    if (!c.pressed) {
+                                        c.consume()
+                                        outcome = 1
+                                        return@withTimeoutOrNull
+                                    }
+                                    if ((c.position - down.position).getDistance() > slop) {
+                                        outcome = 2
+                                        return@withTimeoutOrNull
+                                    }
+                                }
+                            } == null
+
+                            if (!timedOut) {
+                                if (outcome == 1) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.open(startApp)
+                                }
+                                return@awaitEachGesture
                             }
-                        },
-                    )
+
+                            // Bosib turildi: ilovani sudrab ko'chirish
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            dragApp = startApp
+                            dragPos = down.position
+                            var moved = false
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                c.consume()
+                                if (!c.pressed) break
+                                dragPos = c.position
+                                if ((c.position - down.position).getDistance() > slop * 2) moved = true
+                            }
+                            val endPos = dragPos
+                            val dropPage = pagerState.currentPage
+                            dragApp = null
+                            if (moved) dropState.value(startApp, endPos, dropPage) else vm.menuApp = startApp
+                        }
+                    }
+            ) {
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = dragApp == null,
+                    modifier = Modifier.fillMaxSize(),
+                ) { page ->
+                    Box(Modifier.fillMaxSize()) {
+                        if (page == 0 && clockOn) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .offset { IntOffset(0, (clockTop * cellHpx).roundToInt()) }
+                                    .onSizeChanged { if (it.height != clockH) clockH = it.height }
+                            ) {
+                                MovableClock(vm, constraints.maxHeight) { clockDown = it }
+                            }
+                        }
+                        for ((posKey, app) in slotApps) {
+                            if (posKey / PAGE_MUL != page) continue
+                            val slot = posKey % PAGE_MUL
+                            val col = slot % HOME_COLS
+                            val row = slot / HOME_COLS
+                            val isDragged = dragApp?.packageName == app.packageName
+                            Box(
+                                Modifier
+                                    .offset { IntOffset((col * cellWpx).roundToInt(), (row * cellHpx).roundToInt()) }
+                                    .size(cellWdp, HomeCellH)
+                                    .graphicsLayer { alpha = if (isDragged) 0.25f else 1f }
+                            ) {
+                                HomeCell(app, vm.monochrome, app.packageName in vm.locked)
+                            }
+                        }
+                        if (page == 0 && favApps.isEmpty()) {
+                            Box(Modifier.align(Alignment.BottomCenter)) {
+                                GlassCard {
+                                    Text(
+                                        "Bosh ekran bo'sh.\nIlovalar ro'yxatida ilovani bosib turing → Bosh ekranga chiqarish.",
+                                        color = LightGray,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 24.dp, vertical = 20.dp),
-        ) {
-            when (pos) {
-                0 -> {
-                    if (vm.showClock) clockBlock()
-                    Spacer(Modifier.weight(1f))
-                    favBlock()
-                }
-                1 -> {
-                    Spacer(Modifier.weight(1f))
-                    clockBlock()
-                    Spacer(Modifier.weight(1f))
-                    favBlock()
-                }
-                else -> {
-                    // Soat pastga ko'chirilgan: tepadagi joy bo'shaydi va sevimlilar shu yerga o'tadi
-                    favBlock()
-                    Spacer(Modifier.weight(1f))
-                    clockBlock()
+
+                val da = dragApp
+                if (da != null) {
+                    val removeH = with(density) { 72.dp.toPx() }
+                    val inRemove = dragPos.y < removeH
+                    val hCol = (dragPos.x / cellWpx).toInt()
+                    val hRow = (dragPos.y / cellHpx).toInt()
+                    val hSlot = hRow * HOME_COLS + hCol
+                    if (!inRemove && dragPos.x >= 0f && hCol < HOME_COLS && hRow < rows &&
+                        !(pagerState.currentPage == 0 && hSlot in blocked)
+                    ) {
+                        Box(
+                            Modifier
+                                .offset { IntOffset((hCol * cellWpx).roundToInt(), (hRow * cellHpx).roundToInt()) }
+                                .size(cellWdp, HomeCellH)
+                                .padding(3.dp)
+                                .border(BorderStroke(1.5.dp, Color.White.copy(alpha = 0.55f)), RoundedCornerShape(16.dp))
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 4.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color.White.copy(alpha = if (inRemove) 0.38f else 0.16f))
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Text("Bosh ekrandan olib tashlash", color = Color.White, fontSize = 13.sp)
+                    }
+                    Box(
+                        Modifier
+                            .offset { IntOffset((dragPos.x - cellWpx / 2).roundToInt(), (dragPos.y - cellHpx / 2).roundToInt()) }
+                            .size(cellWdp, HomeCellH)
+                            .graphicsLayer { scaleX = 1.15f; scaleY = 1.15f; alpha = 0.92f }
+                    ) {
+                        HomeCell(da, vm.monochrome, da.packageName in vm.locked)
+                    }
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
-            SearchPill(vm)
+            val currentEmpty = slotApps.keys.none { it / PAGE_MUL == pagerState.currentPage }
+            PageIndicator(
+                count = pages,
+                current = pagerState.currentPage,
+                currentEmpty = currentEmpty,
+                onAdd = {
+                    vm.addHomePage(pages)
+                    goTo = pages
+                },
+                onRemove = { vm.removeHomePage(pagerState.currentPage) },
+            )
+            Spacer(Modifier.height(8.dp))
+            HomeHandle(vm)
             Spacer(Modifier.height(6.dp))
         }
+    }
+}
+
+/** Bosh ekrandagi ilova katakchasi (bosish va sudrash HomeScreen'dagi umumiy ishora orqali). */
+@Composable
+private fun HomeCell(app: AppEntry, mono: Boolean, locked: Boolean) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(vertical = 6.dp, horizontal = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Image(
+            bitmap = app.icon,
+            contentDescription = null,
+            modifier = Modifier
+                .size(50.dp)
+                .border(BorderStroke(1.5.dp, Color.White), RoundedCornerShape(16.dp))
+                .padding(3.dp)
+                .clip(RoundedCornerShape(13.dp)),
+            colorFilter = if (mono && !app.customIcon) MonoFilter else null,
+        )
+        Spacer(Modifier.height(5.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                app.label,
+                color = Color.White,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(shadow = ReadableShadow),
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (locked) {
+                Spacer(Modifier.width(4.dp))
+                LockBadge()
+            }
+        }
+    }
+}
+
+/** Sahifa nuqtalari + yangi sahifa qo'shish (+) va bo'sh sahifani o'chirish (−). */
+@Composable
+private fun PageIndicator(
+    count: Int,
+    current: Int,
+    currentEmpty: Boolean,
+    onAdd: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().height(28.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (count > 1 && currentEmpty) {
+            Text(
+                "−", color = LightGray, fontSize = 20.sp,
+                modifier = Modifier.clip(CircleShape).clickable { onRemove() }.padding(horizontal = 12.dp),
+            )
+        }
+        repeat(count) { i ->
+            Box(
+                Modifier
+                    .padding(horizontal = 4.dp)
+                    .size(if (i == current) 8.dp else 6.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = if (i == current) 0.95f else 0.35f))
+            )
+        }
+        Text(
+            "+", color = LightGray, fontSize = 20.sp,
+            modifier = Modifier.clip(CircleShape).clickable { onAdd() }.padding(horizontal = 12.dp),
+        )
     }
 }
 
@@ -322,67 +650,43 @@ private fun MovableClock(vm: LauncherViewModel, rootH: Int, onPressed: (Boolean)
     }
 }
 
+/** Kichik uy belgisi va tagida qisqa chiziqcha: bosilsa yoki yuqoriga surilsa ilovalar ro'yxati ochiladi. */
 @Composable
-private fun FavoritesCard(vm: LauncherViewModel, favApps: List<AppEntry>, maxH: androidx.compose.ui.unit.Dp) {
-    if (favApps.isEmpty()) {
-        GlassCard {
-            Text(
-                "Bosh ekran bo'sh.\nIlovalar ro'yxatida ilovani bosib turing → Bosh ekranga chiqarish.",
-                color = LightGray,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(16.dp),
-            )
-        }
-    } else {
-        // Oddiy telefondagidek: yonma-yon, har qatorda 5 tagacha, ikonka tagida nom
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxH)
-                .verticalScroll(rememberScrollState())
-        ) {
-            favApps.chunked(5).forEach { rowApps ->
-                Row(Modifier.fillMaxWidth()) {
-                    rowApps.forEach { app ->
-                        Box(Modifier.weight(1f)) {
-                            AppCell(
-                                app = app,
-                                mono = vm.monochrome,
-                                locked = app.packageName in vm.locked,
-                                ring = true,
-                                iconSize = 50,
-                                labelSize = 11,
-                                onClick = { vm.open(app) },
-                                onLongClick = { vm.menuApp = app },
-                            )
-                        }
-                    }
-                    repeat(5 - rowApps.size) { Spacer(Modifier.weight(1f)) }
-                }
-            }
-        }
-    }
-}
-
-/** Qidiruv "tabletka"si: bosilsa ilovalar ro'yxati ochiladi. */
-@Composable
-private fun SearchPill(vm: LauncherViewModel) {
-    Row(
+private fun HomeHandle(vm: LauncherViewModel) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(52.dp)
-            .clip(RoundedCornerShape(26.dp))
-            .background(Color.White.copy(alpha = 0.12f))
-            .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)), RoundedCornerShape(26.dp))
+            .height(44.dp)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-            ) { vm.screen = Screen.DRAWER }
-            .padding(horizontal = 20.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            ) { vm.screen = Screen.DRAWER },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Text("Ilovalar va qidiruv", color = LightGray, fontSize = 15.sp, modifier = Modifier.weight(1f))
-        Text("⌃", color = LightGray, fontSize = 18.sp)
+        Canvas(Modifier.size(22.dp)) {
+            val w = size.width
+            val h = size.height
+            val stroke = Stroke(width = w * 0.09f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            val house = Path().apply {
+                moveTo(w * 0.08f, h * 0.50f)
+                lineTo(w * 0.50f, h * 0.12f)
+                lineTo(w * 0.92f, h * 0.50f)
+                moveTo(w * 0.20f, h * 0.44f)
+                lineTo(w * 0.20f, h * 0.88f)
+                lineTo(w * 0.80f, h * 0.88f)
+                lineTo(w * 0.80f, h * 0.44f)
+            }
+            drawPath(house, Color.White.copy(alpha = 0.9f), style = stroke)
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            Modifier
+                .width(28.dp)
+                .height(3.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color.White.copy(alpha = 0.7f))
+        )
     }
 }
 
@@ -464,6 +768,28 @@ private fun DrawerScreen(vm: LauncherViewModel) {
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .nestedScroll(closeOnPullDown)
+            // Ekranning tepa qismidan pastga surish: ilova ustidan boshlansa ham bosh ekranga qaytadi
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (down.position.y > 180.dp.toPx()) return@awaitEachGesture
+                    val threshold = maxOf(48.dp.toPx(), viewConfiguration.touchSlop * 2f)
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!c.pressed) break
+                        val dy = c.position.y - down.position.y
+                        val dx = abs(c.position.x - down.position.x)
+                        if (dy > threshold && dy > dx) {
+                            c.consume()
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            vm.goHome()
+                            break
+                        }
+                        if (dy < -threshold || dx > threshold * 1.5f) break
+                    }
+                }
+            }
             // Qidiruv maydoni va bo'sh joylarda tepadan pastga surish
             .pointerInput(Unit) {
                 var total = 0f
@@ -834,6 +1160,8 @@ private fun SettingsScreen(vm: LauncherViewModel) {
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
                 )
                 SettingsLink("Ruxsat berish", "\"Boshqa ilovalar ustida ko'rsatish\"") { vm.openOverlayPermission() }
+                SettingSwitch("Ilova ichidan pufakcha qilish", "Ochiq ilovaning pastidagi chiziqchadan ushlab, ekran chetiga olib boring", vm.edgeGesture, vm::updateEdgeGesture)
+                SettingsLink("Maxsus imkoniyatni yoqish", "\"Dark wTheme\" xizmatini yoqing (ochiq ilovani aniqlash uchun)") { vm.openAccessibilitySettings() }
                 SettingsLink("Barcha pufakchalarni yopish", "Ekrandagi hamma pufakchalar olib tashlanadi") { vm.closeAllBubbles() }
             }
         }
@@ -1049,26 +1377,36 @@ private fun MenuItem(text: String, onClick: () -> Unit) {
 @Composable
 private fun ClockStylePicker(selected: Int, onSelect: (Int) -> Unit) {
     val haptic = LocalHapticFeedback.current
+    val names = listOf("Qulf ekrani", "Gorizontal", "Analog")
+    @Composable
+    fun Chip(i: Int) {
+        val sel = i == selected
+        Text(
+            names[i],
+            color = if (sel) Color.Black else Color.White,
+            fontSize = 14.sp,
+            maxLines = 1,
+            modifier = Modifier
+                .clip(RoundedCornerShape(20.dp))
+                .background(if (sel) Color.White else Color.White.copy(alpha = 0.10f))
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect(i)
+                }
+                .padding(horizontal = 16.dp, vertical = 9.dp),
+        )
+    }
     Column(Modifier.padding(vertical = 10.dp)) {
         Text("Soat uslubi", color = Color.White, fontSize = 17.sp)
         Spacer(Modifier.height(8.dp))
+        // Sig'masligi uchun "Analog" ikkinchi qatorga tushadi
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Qulf ekrani", "Gorizontal", "Analog").forEachIndexed { i, name ->
-                val sel = i == selected
-                Text(
-                    name,
-                    color = if (sel) Color.Black else Color.White,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(if (sel) Color.White else Color.White.copy(alpha = 0.10f))
-                        .clickable {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelect(i)
-                        }
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
-                )
-            }
+            Chip(0)
+            Chip(1)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Chip(2)
         }
     }
 }

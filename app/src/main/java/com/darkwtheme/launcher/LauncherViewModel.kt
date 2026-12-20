@@ -37,6 +37,59 @@ import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
+const val HOME_COLS = 5
+const val PAGE_MUL = 1000
+const val MAX_HOME_PAGES = 10
+
+/**
+ * Bosh ekran katakchalariga ilovalarni joylaydi. Saqlangan joy to'g'ri va bo'sh bo'lsa saqlanadi,
+ * aks holda ilova birinchi bo'sh katakka tushadi (kerak bo'lsa yangi sahifa ochiladi).
+ * blocked — 0-sahifada soat egallagan kataklar.
+ */
+fun computeHomeLayout(
+    favs: List<String>,
+    stored: Map<String, Int>,
+    rows: Int,
+    blocked: Set<Int>,
+    minPages: Int,
+): Pair<Map<String, Int>, Int> {
+    val perPage = HOME_COLS * rows.coerceAtLeast(1)
+    var pages = minPages.coerceAtLeast(1)
+    val used = HashSet<Int>()
+    val result = LinkedHashMap<String, Int>()
+    val pending = ArrayList<String>()
+    for (pkg in favs) {
+        val v = stored[pkg]
+        val pg = if (v != null) v / PAGE_MUL else -1
+        val sl = if (v != null) v % PAGE_MUL else -1
+        val ok = v != null && pg in 0 until MAX_HOME_PAGES && sl in 0 until perPage && !(pg == 0 && sl in blocked)
+        if (ok && used.add(v!!)) {
+            result[pkg] = v
+            if (pg >= pages) pages = pg + 1
+        } else {
+            pending.add(pkg)
+        }
+    }
+    for (pkg in pending) {
+        var placed = false
+        var pg = 0
+        while (!placed) {
+            if (pg >= pages) pages = pg + 1
+            for (sl in 0 until perPage) {
+                val v = pg * PAGE_MUL + sl
+                if (pg == 0 && sl in blocked) continue
+                if (used.add(v)) {
+                    result[pkg] = v
+                    placed = true
+                    break
+                }
+            }
+            pg++
+        }
+    }
+    return result to pages
+}
+
 enum class Screen { HOME, DRAWER, SETTINGS, HIDDEN, SECURITY }
 enum class CredType { PIN, PATTERN }
 
@@ -110,6 +163,11 @@ class LauncherPrefs(context: Context) {
         get() = sp.getString("bubbles", "").orEmpty().split(",").filter { it.isNotEmpty() }
         set(v) = sp.edit().putString("bubbles", v.joinToString(",")).apply()
 
+    /** Boshqa ilova ichidan pastdan ushlab chetga olib borib pufakcha qilish ishorasi */
+    var edgeGesture: Boolean
+        get() = sp.getBoolean("edge_gesture", true)
+        set(v) = sp.edit().putBoolean("edge_gesture", v).apply()
+
     var lockSettings: Boolean
         get() = sp.getBoolean("lock_settings", false)
         set(v) = sp.edit().putBoolean("lock_settings", v).apply()
@@ -141,6 +199,20 @@ class LauncherPrefs(context: Context) {
     var favorites: List<String>
         get() = sp.getString("favorites", "").orEmpty().split(",").filter { it.isNotEmpty() }
         set(v) = sp.edit().putString("favorites", v.joinToString(",")).apply()
+
+    // ---- Bosh ekran sahifalari va ilovalar joylashuvi ----
+    var homePages: Int
+        get() = sp.getInt("home_pages", 1).coerceAtLeast(1)
+        set(v) = sp.edit().putInt("home_pages", v).apply()
+
+    /** paket -> sahifa * 1000 + katak raqami (qator * ustunlar + ustun) */
+    var homePos: Map<String, Int>
+        get() = sp.getString("home_pos", "").orEmpty().split(";").mapNotNull { e ->
+            val i = e.lastIndexOf(':')
+            val n = e.substring(i + 1).toIntOrNull()
+            if (i > 0 && n != null) e.substring(0, i) to n else null
+        }.toMap()
+        set(v) = sp.edit().putString("home_pos", v.entries.joinToString(";") { it.key + ":" + it.value }).apply()
 
     // ---- Yashirilgan va qulflangan ilovalar ----
     var hidden: Set<String>
@@ -225,10 +297,13 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     var dim by mutableStateOf(prefs.dim); private set
     var gridColumns by mutableStateOf(prefs.gridColumns); private set
     var lockSettings by mutableStateOf(prefs.lockSettings); private set
+    var edgeGesture by mutableStateOf(prefs.edgeGesture); private set
     var clockPos by mutableStateOf(prefs.clockPos); private set
     var usageTick by mutableStateOf(0); private set
     var clock24 by mutableStateOf(prefs.clock24); private set
     var favorites by mutableStateOf(prefs.favorites); private set
+    var homePos by mutableStateOf(prefs.homePos); private set
+    var homePages by mutableStateOf(prefs.homePages); private set
 
     var hidden by mutableStateOf(prefs.hidden); private set
     var locked by mutableStateOf(prefs.locked); private set
@@ -333,6 +408,51 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         val new = if (pkg in favorites) favorites - pkg else favorites + pkg
         favorites = new
         prefs.favorites = new
+    }
+
+    // ------------------------- bosh ekran sahifalari -------------------------
+    /** Hisoblangan joylashuvni saqlaydi (ilovalar hali yuklanmagan bo'lsa chaqirilmaydi). */
+    fun setHomeLayout(layout: Map<String, Int>, pages: Int) {
+        val keep = homePos.filter { (k, _) -> k !in layout && k in favorites }
+        homePos = layout + keep
+        homePages = pages.coerceAtLeast(1)
+        prefs.homePos = homePos
+        prefs.homePages = homePages
+    }
+
+    /** Ilovani boshqa katakka o'tkazadi; katak band bo'lsa, ikkala ilova o'rin almashadi. */
+    fun moveHome(pkg: String, target: Int, layout: Map<String, Int>, pages: Int) {
+        val next = layout.toMutableMap()
+        val old = next[pkg]
+        val other = next.entries.firstOrNull { it.value == target && it.key != pkg }?.key
+        if (other != null && old != null) next[other] = old
+        next[pkg] = target
+        setHomeLayout(next, maxOf(pages, target / PAGE_MUL + 1))
+    }
+
+    fun addHomePage(currentPages: Int) {
+        if (currentPages >= MAX_HOME_PAGES) return
+        homePages = currentPages + 1
+        prefs.homePages = homePages
+    }
+
+    /** Faqat bo'sh sahifani o'chiradi; yuqoridagi sahifalar bittaga pastga siljiydi. */
+    fun removeHomePage(page: Int) {
+        if (homePages <= 1) return
+        if (homePos.any { (k, v) -> k in favorites && v / PAGE_MUL == page }) return
+        val shifted = HashMap<String, Int>()
+        for ((k, v) in homePos) {
+            val pg = v / PAGE_MUL
+            when {
+                pg == page -> Unit
+                pg > page -> shifted[k] = v - PAGE_MUL
+                else -> shifted[k] = v
+            }
+        }
+        homePos = shifted
+        homePages -= 1
+        prefs.homePos = homePos
+        prefs.homePages = homePages
     }
 
     // ------------------------- yashirish / qulflash -------------------------
@@ -502,6 +622,10 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         if (prefs.bubbles.isEmpty()) return
         ContextCompat.startForegroundService(getApplication<Application>(), bubbleIntent(BubbleService.ACTION_CLEAR))
     }
+
+    fun updateEdgeGesture(v: Boolean) { edgeGesture = v; prefs.edgeGesture = v }
+
+    fun openAccessibilitySettings() = startSafe(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
 
     fun openOverlayPermission() = startSafe(
         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getApplication<Application>().packageName))
