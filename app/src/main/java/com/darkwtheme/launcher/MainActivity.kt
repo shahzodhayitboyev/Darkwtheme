@@ -19,6 +19,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(AColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AColor.TRANSPARENT),
         )
+        vm.applyWallpaperOnFirstRun()
         setContent {
             DarkWTheme { LauncherRoot(vm) }
         }

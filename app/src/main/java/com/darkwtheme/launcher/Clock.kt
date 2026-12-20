@@ -77,8 +77,6 @@ fun HomeClock(style: Int, is24: Boolean) {
 private fun DateLine(date: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text13(date)
-        Spacer(Modifier.width(12.dp))
-        Box(Modifier.width(32.dp).height(1.dp).background(Color.White.copy(alpha = 0.45f)))
     }
 }
 

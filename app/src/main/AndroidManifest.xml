@@ -4,6 +4,14 @@
     <!-- Ilovani o'chirish (ACTION_DELETE) uchun -->
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
+    <!-- Fon rasmini o'rnatish uchun -->
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
+
+    <!-- Suzuvchi ilova pufakchalari -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
     <!-- PackageManager orqali o'rnatilgan ilovalarni ko'rish -->
     <queries>
         <intent>
@@ -24,6 +32,9 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|fontScale|locale|layoutDirection"
             android:stateNotNeeded="true"
             android:resumeWhilePausing="true"
             android:windowSoftInputMode="adjustResize"
@@ -42,5 +53,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".BubbleService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="floating_app_bubbles" />
+        </service>
     </application>
 </manifest>

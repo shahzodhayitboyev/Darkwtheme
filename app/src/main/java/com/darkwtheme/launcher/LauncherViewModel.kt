@@ -17,6 +17,8 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
+import android.app.WallpaperManager
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -90,6 +92,43 @@ class LauncherPrefs(context: Context) {
     var autoKeyboard: Boolean
         get() = sp.getBoolean("auto_keyboard", false)
         set(v) = sp.edit().putBoolean("auto_keyboard", v).apply()
+
+    /** 0 = ichki rasm (Oy va ko'l), 1 = tizim fon rasmi */
+    var bgMode: Int
+        get() = sp.getInt("bg_mode", 1)
+        set(v) = sp.edit().putInt("bg_mode", v).apply()
+
+    var drawerGrid: Boolean
+        get() = sp.getBoolean("drawer_grid", true)
+        set(v) = sp.edit().putBoolean("drawer_grid", v).apply()
+
+    var wallpaperApplied: Boolean
+        get() = sp.getBoolean("wallpaper_applied", false)
+        set(v) = sp.edit().putBoolean("wallpaper_applied", v).apply()
+
+    var bubbles: List<String>
+        get() = sp.getString("bubbles", "").orEmpty().split(",").filter { it.isNotEmpty() }
+        set(v) = sp.edit().putString("bubbles", v.joinToString(",")).apply()
+
+    var lockSettings: Boolean
+        get() = sp.getBoolean("lock_settings", false)
+        set(v) = sp.edit().putBoolean("lock_settings", v).apply()
+
+    /** Soat joylashuvi: 0 = tepada, 1 = o'rtada, 2 = pastda */
+    var clockPos: Int
+        get() = sp.getInt("clock_pos", 0)
+        set(v) = sp.edit().putInt("clock_pos", v).apply()
+
+    var dim: Float
+        get() = sp.getFloat("dim", 0.28f)
+        set(v) = sp.edit().putFloat("dim", v).apply()
+
+    var gridColumns: Int
+        get() = sp.getInt("grid_columns", 4)
+        set(v) = sp.edit().putInt("grid_columns", v).apply()
+
+    fun useCount(pkg: String): Int = sp.getInt("use_$pkg", 0)
+    fun bumpUse(pkg: String) = sp.edit().putInt("use_$pkg", useCount(pkg) + 1).apply()
 
     var clockStyle: Int
         get() = sp.getInt("clock_style", 0)
@@ -181,6 +220,13 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     var showClock by mutableStateOf(prefs.showClock); private set
     var autoKeyboard by mutableStateOf(prefs.autoKeyboard); private set
     var clockStyle by mutableStateOf(prefs.clockStyle); private set
+    var bgMode by mutableStateOf(prefs.bgMode); private set
+    var drawerGrid by mutableStateOf(prefs.drawerGrid); private set
+    var dim by mutableStateOf(prefs.dim); private set
+    var gridColumns by mutableStateOf(prefs.gridColumns); private set
+    var lockSettings by mutableStateOf(prefs.lockSettings); private set
+    var clockPos by mutableStateOf(prefs.clockPos); private set
+    var usageTick by mutableStateOf(0); private set
     var clock24 by mutableStateOf(prefs.clock24); private set
     var favorites by mutableStateOf(prefs.favorites); private set
 
@@ -273,6 +319,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun launchNow(app: AppEntry) {
+        prefs.bumpUse(app.packageName); usageTick++
         val intent = Intent(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
             .setComponent(ComponentName(app.packageName, app.activityName))
@@ -416,12 +463,100 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ------------------------- sozlamalar -------------------------
-    fun setShowIcons(v: Boolean) { showIcons = v; prefs.showIcons = v }
-    fun setMonochrome(v: Boolean) { monochrome = v; prefs.monochrome = v }
-    fun setShowClock(v: Boolean) { showClock = v; prefs.showClock = v }
-    fun setClockStyle(v: Int) { clockStyle = v; prefs.clockStyle = v }
-    fun setClock24(v: Boolean) { clock24 = v; prefs.clock24 = v }
-    fun setAutoKeyboard(v: Boolean) { autoKeyboard = v; prefs.autoKeyboard = v }
+    fun updateShowIcons(v: Boolean) { showIcons = v; prefs.showIcons = v }
+    fun updateMonochrome(v: Boolean) { monochrome = v; prefs.monochrome = v }
+    fun updateShowClock(v: Boolean) { showClock = v; prefs.showClock = v }
+    fun updateClockStyle(v: Int) { clockStyle = v; prefs.clockStyle = v }
+    fun updateClock24(v: Boolean) { clock24 = v; prefs.clock24 = v }
+    fun updateAutoKeyboard(v: Boolean) { autoKeyboard = v; prefs.autoKeyboard = v }
+    fun updateBgMode(v: Int) { bgMode = v; prefs.bgMode = v }
+    // ------------------------- suzuvchi pufakchalar -------------------------
+    fun isBubble(pkg: String): Boolean = pkg in prefs.bubbles
+
+    private fun bubbleIntent(action: String, pkg: String? = null): Intent {
+        val ctx = getApplication<Application>()
+        return Intent(ctx, BubbleService::class.java).setAction(action).apply {
+            if (pkg != null) putExtra(BubbleService.EXTRA_PKG, pkg)
+        }
+    }
+
+    fun toggleBubble(app: AppEntry) {
+        val ctx = getApplication<Application>()
+        if (isBubble(app.packageName)) {
+            ContextCompat.startForegroundService(ctx, bubbleIntent(BubbleService.ACTION_REMOVE, app.packageName))
+            return
+        }
+        if (!Settings.canDrawOverlays(ctx)) {
+            Toast.makeText(ctx, "Avval \"Boshqa ilovalar ustida ko'rsatish\" ruxsatini bering", Toast.LENGTH_LONG).show()
+            openOverlayPermission()
+            return
+        }
+        if (prefs.bubbles.size >= BubbleService.MAX) {
+            Toast.makeText(ctx, "Eng ko'pi bilan ${BubbleService.MAX} ta pufakcha", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ContextCompat.startForegroundService(ctx, bubbleIntent(BubbleService.ACTION_ADD, app.packageName))
+    }
+
+    fun closeAllBubbles() {
+        if (prefs.bubbles.isEmpty()) return
+        ContextCompat.startForegroundService(getApplication<Application>(), bubbleIntent(BubbleService.ACTION_CLEAR))
+    }
+
+    fun openOverlayPermission() = startSafe(
+        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getApplication<Application>().packageName))
+    )
+
+    /** Sozlamalarni ochish: parol yoqilgan bo'lsa avval PIN / grafik chizma so'raladi. */
+    fun openSettings() {
+        if (lockSettings && hasCredential) requireAuth("Sozlamalar") { screen = Screen.SETTINGS }
+        else screen = Screen.SETTINGS
+    }
+
+    fun updateLockSettings(on: Boolean) {
+        if (on && !hasCredential) {
+            notice = "Sozlamalarni himoyalash uchun avval PIN yoki grafik chizma o'rnating."
+            screen = Screen.SECURITY
+            return
+        }
+        lockSettings = on
+        prefs.lockSettings = on
+    }
+
+    fun updateClockPos(v: Int) { clockPos = v; prefs.clockPos = v }
+    fun updateDim(v: Float) { dim = v; prefs.dim = v }
+    fun updateGridColumns(v: Int) { gridColumns = v; prefs.gridColumns = v }
+    fun topApps(n: Int): List<AppEntry> =
+        apps.filter { prefs.useCount(it.packageName) > 0 }
+            .sortedByDescending { prefs.useCount(it.packageName) }
+            .take(n)
+
+    fun updateDrawerGrid(v: Boolean) { drawerGrid = v; prefs.drawerGrid = v }
+
+    /** Ichki "Oy va ko'l" rasmini tizim fon rasmi (bosh + qulf ekrani) qilib o'rnatadi. */
+    /** Ilova birinchi marta ochilganda "Oy va ko'l" fonini bosh va qulf ekraniga avtomatik o'rnatadi. */
+    fun applyWallpaperOnFirstRun() {
+        if (!prefs.wallpaperApplied) applyMoonWallpaper(silent = true)
+    }
+
+    fun applyMoonWallpaper(silent: Boolean = false) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bmp = BitmapFactory.decodeResource(ctx.resources, R.drawable.bg_moon_lake)
+                    val wm = WallpaperManager.getInstance(ctx)
+                    wm.setBitmap(bmp, null, true, WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK)
+                }.isSuccess
+            }
+            if (ok) { updateBgMode(1); prefs.wallpaperApplied = true }
+            if (!silent || !ok) Toast.makeText(
+                ctx,
+                if (ok) "Fon rasmi o'rnatildi" else "Fon rasmini o'rnatib bo'lmadi",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
 }
 
 /** Oq doira ichida qora bosh harf: minimalist "harfli" ikonka. */
