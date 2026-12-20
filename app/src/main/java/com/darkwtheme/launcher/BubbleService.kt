@@ -30,14 +30,15 @@ import android.widget.Toast
 import kotlin.math.hypot
 
 /**
- * Suzuvchi ilova pufakchalari (bir vaqtda 5 tagacha).
+ * Suzuvchi ilova pufakchalari (bir vaqtda 15 tagacha, 5 tadan qatorlab).
  *
  * - Yig'ilgan holat: ekranda faqat BITTA "bosh" pufakcha turadi (ustida pufakchalar soni).
- * - Bosh pufakcha bosilsa, 5 tagacha ilova bitta gorizontal qatorda ochiladi.
- *   Qatorning chetida yig'ish uchun strelka (‹ / ›) bor.
+ * - Bosh pufakcha bosilsa, ilovalar VERTIKAL ustunda ochiladi (ekranga sig'masa, yonma-yon ustunlarga bo'linadi).
+ *   Ustunning yuqorisida yig'ish uchun strelka (‹ / ›) bor.
  * - Qatordagi ilova bosilsa ochiladi (erkin oynalar yoqilgan telefonlarda kichik oynada),
  *   bosib turilsa pufakchalardan olib tashlanadi, qator o'zi surilsa joyi o'zgaradi.
- * - Bosh pufakcha chekkaga tortilsa kichrayib, xira bo'lib chetga yopishadi.
+ * - Bosh pufakcha qo'yib yuborilsa, eng yaqin ekran chetiga yopishadi va biroz vaqtdan keyin xiralashadi;
+ *   tegilsa yana to'liq ko'rinadi.
  * - Bosh pufakcha pastdagi "✕" ga tashlansa hamma pufakchalar yopiladi.
  */
 class BubbleService : Service() {
@@ -47,9 +48,28 @@ class BubbleService : Service() {
         const val ACTION_REMOVE = "com.darkwtheme.launcher.BUBBLE_REMOVE"
         const val ACTION_CLEAR = "com.darkwtheme.launcher.BUBBLE_CLEAR"
         const val EXTRA_PKG = "pkg"
-        const val MAX = 5
+        const val MAX = 15
+        const val COLS = 5
+        /** Pufakcha oynalari ekranda turganda true; xizmat o'ldirilsa avtomatik false bo'ladi. */
+        @Volatile var alive = false
+        private var lastCheck = 0L
+
+        /** Pufakchalar bor-u, xizmat tizim tomonidan o'ldirilgan bo'lsa, uni qayta ishga tushiradi. */
+        fun ensureRunning(ctx: android.content.Context) {
+            if (alive) return
+            val now = System.currentTimeMillis()
+            if (now - lastCheck < 2500) return
+            lastCheck = now
+            runCatching {
+                if (!Settings.canDrawOverlays(ctx)) return
+                if (LauncherPrefs(ctx).bubbles.isEmpty()) return
+                androidx.core.content.ContextCompat.startForegroundService(ctx, Intent(ctx, BubbleService::class.java))
+            }
+        }
         private const val BASE_DP = 56
-        private const val CHANNEL = "bubbles"
+        /** Chetga yopishgan pufakchaning xira holatdagi shaffofligi. */
+        private const val DOCK_ALPHA = 0.4f
+        private const val CHANNEL = "bubbles2"
         private const val NOTIF_ID = 41
     }
 
@@ -64,8 +84,8 @@ class BubbleService : Service() {
     private var headDocked = false
     private var headAnim: ValueAnimator? = null
 
-    // ---- ochilgan gorizontal qator ----
-    private var bar: LinearLayout? = null
+    // ---- ochilgan vertikal ustun ----
+    private var bar: FrameLayout? = null
     private var barLp: WindowManager.LayoutParams? = null
     private var barPkgs: List<String> = emptyList()
     private var expanded = false
@@ -120,7 +140,7 @@ class BubbleService : Service() {
     private fun startFg() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Suzuvchi pufakchalar", NotificationManager.IMPORTANCE_MIN)
+            NotificationChannel(CHANNEL, "Suzuvchi pufakchalar", NotificationManager.IMPORTANCE_LOW)
         )
         val clear = PendingIntent.getService(
             this, 0,
@@ -184,6 +204,7 @@ class BubbleService : Service() {
     }
 
     private fun removeAllViews() {
+        alive = false
         removeHead()
         removeBar()
         hideTrash()
@@ -229,7 +250,7 @@ class BubbleService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (startRight) w - size - dp(8) else dp(8)
+            x = if (startRight) w - size else 0
             y = (if (lastY >= 0) lastY else dp(160)).coerceIn(0, h - size)
         }
         headIcon = iv
@@ -241,6 +262,13 @@ class BubbleService : Service() {
         if (runCatching { wm.addView(root, lp) }.isFailure) {
             head = null
             headLp = null
+        } else {
+            alive = true
+            // Chetga yopishgan holat: biroz kichrayib, xiralashadi
+            headDocked = true
+            root.scaleX = 0.88f
+            root.scaleY = 0.88f
+            root.animate().alpha(DOCK_ALPHA).setStartDelay(900).setDuration(350).start()
         }
     }
 
@@ -275,6 +303,8 @@ class BubbleService : Service() {
                     startX = lp.x; startY = lp.y
                     moved = false
                     headAnim?.cancel()
+                    view.animate().cancel()
+                    view.alpha = 1f
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX
@@ -285,7 +315,7 @@ class BubbleService : Service() {
                     }
                     if (moved) {
                         val (w, h) = screenSize()
-                        lp.x = (startX + dx).toInt().coerceIn(-dp(30), w - size + dp(30))
+                        lp.x = (startX + dx).toInt().coerceIn(0, w - size)
                         lp.y = (startY + dy).toInt().coerceIn(0, h - size)
                         headDocked = false
                         applyHeadVisual(view, lp)
@@ -313,7 +343,7 @@ class BubbleService : Service() {
         }
     }
 
-    /** Chekkaga yaqinlashgan sari kichrayadi va xiralashadi. */
+    /** Sudralayotganda chekkaga yaqinlashgan sari kichrayadi (xiralashish qo'yib yuborilgandan keyin). */
     private fun applyHeadVisual(view: View, lp: WindowManager.LayoutParams) {
         val (w, _) = screenSize()
         val size = dp(BASE_DP)
@@ -326,16 +356,17 @@ class BubbleService : Service() {
             d >= far -> { s = 1f; a = 1f }
             d >= near -> {
                 val t = (d - near).toFloat() / (far - near)
-                s = 0.75f + 0.25f * t
-                a = 0.9f + 0.1f * t
+                s = 0.88f + 0.12f * t
+                a = 1f
             }
-            else -> { s = 0.5f; a = 0.5f }
+            else -> { s = 0.88f; a = 1f }
         }
         view.scaleX = s
         view.scaleY = s
         view.alpha = a
     }
 
+    /** Qo'yib yuborilganda eng yaqin ekran chetiga yopishadi va biroz turib xiralashadi. */
     private fun settleHead(view: View, lp: WindowManager.LayoutParams) {
         val (w, _) = screenSize()
         val size = dp(BASE_DP)
@@ -343,15 +374,12 @@ class BubbleService : Service() {
         val right = w - (lp.x + size)
         lastY = lp.y
         onRight = left > right
-        if (minOf(left, right) < dp(40)) {
-            headDocked = true
-            val target = if (left <= right) -dp(20) else w - size + dp(20)
-            animateHeadX(view, lp, target)
-            view.animate().scaleX(0.5f).scaleY(0.5f).alpha(0.5f).setDuration(180).start()
-        } else {
-            headDocked = false
-            applyHeadVisual(view, lp)
-        }
+        headDocked = true
+        val target = if (left <= right) 0 else w - size
+        animateHeadX(view, lp, target)
+        view.animate().cancel()
+        view.animate().scaleX(0.88f).scaleY(0.88f).alpha(DOCK_ALPHA)
+            .setStartDelay(900).setDuration(350).start()
     }
 
     private fun animateHeadX(view: View, lp: WindowManager.LayoutParams, target: Int) {
@@ -367,7 +395,7 @@ class BubbleService : Service() {
     }
 
     // ------------------------------------------------------------------
-    //  OCHILGAN HOLAT: gorizontal qator + yig'ish strelkasi
+    //  OCHILGAN HOLAT: vertikal ustun + yig'ish strelkasi
     // ------------------------------------------------------------------
     private fun expand() {
         val lp = headLp ?: return
@@ -413,34 +441,45 @@ class BubbleService : Service() {
         val pad = dp(6)
         val margin = dp(6)
         val count = pkgs.size + 1 // + strelka tugmasi
-        val maxItem = (w - margin * 2 - pad * 2 - gap * (count - 1)) / count
-        val item = minOf(dp(52), maxItem)
-        val barW = pad * 2 + item * count + gap * (count - 1)
-        val barH = item + pad * 2
+        val item = dp(52)
+        // VERTIKAL ustun: ekran balandligiga sig'masa, qo'shimcha ustunlarga o'tadi
+        val availH = h - dp(96)
+        val maxRows = ((availH - pad * 2 + gap) / (item + gap)).coerceAtLeast(1)
+        val rows = minOf(count, maxRows)
+        val cols = (count + rows - 1) / rows
+        val barW = pad * 2 + item * cols + gap * (cols - 1)
+        val barH = pad * 2 + item * rows + gap * (rows - 1)
 
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(pad, pad, pad, pad)
+        val row = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = barH / 2f
+                cornerRadius = minOf(barW / 2f, dp(30).toFloat())
                 setColor(Color.argb(235, 21, 21, 21))
                 setStroke(dp(1), Color.argb(60, 255, 255, 255))
             }
             elevation = dp(6).toFloat()
         }
 
-        fun add(v: View) {
-            val p = LinearLayout.LayoutParams(item, item)
-            if (row.childCount > 0) p.marginStart = gap
+        // Katak tartibi (ustunlab, yuqoridan pastga): strelka chekka tomondagi ustunning tepasida
+        val arrowSlot = if (onRight) (cols - 1) * rows else 0
+        val slotPkgs = ArrayList<String?>()
+        var next = 0
+        val arrow = makeArrow(onRight)
+        for (i in 0 until count) {
+            val v: View
+            if (i == arrowSlot) {
+                slotPkgs.add(null)
+                v = arrow
+            } else {
+                val pkg = pkgs[next++]
+                slotPkgs.add(pkg)
+                v = makeItem(pkg)
+            }
+            val p = FrameLayout.LayoutParams(item, item, Gravity.TOP or Gravity.START)
+            p.leftMargin = pad + (i / rows) * (item + gap)
+            p.topMargin = pad + (i % rows) * (item + gap)
             row.addView(v, p)
         }
-
-        val arrow = makeArrow(onRight)
-        if (!onRight) add(arrow)
-        pkgs.forEach { add(makeItem(it)) }
-        if (onRight) add(arrow)
 
         val lp = WindowManager.LayoutParams(
             barW, barH, overlayType(),
@@ -455,11 +494,13 @@ class BubbleService : Service() {
         bar = row
         barLp = lp
         barPkgs = pkgs
-        attachBarTouch(row, lp, pkgs, arrow)
+        attachBarTouch(row, lp, slotPkgs, arrow)
         if (runCatching { wm.addView(row, lp) }.isFailure) {
             bar = null
             barLp = null
             barPkgs = emptyList()
+        } else {
+            alive = true
         }
     }
 
@@ -494,7 +535,7 @@ class BubbleService : Service() {
         return root
     }
 
-    private fun attachBarTouch(row: LinearLayout, lp: WindowManager.LayoutParams, pkgs: List<String>, arrow: View) {
+    private fun attachBarTouch(row: FrameLayout, lp: WindowManager.LayoutParams, slotPkgs: List<String?>, arrow: View) {
         var downX = 0f
         var downY = 0f
         var startX = 0
@@ -503,20 +544,19 @@ class BubbleService : Service() {
         var longFired = false
         var pressedPkg: String? = null
         val slop = ViewConfiguration.get(this).scaledTouchSlop
+        val tol = dp(3)
 
-        fun hit(x: Float): View? {
+        fun hit(x: Float, y: Float): View? {
             for (i in 0 until row.childCount) {
                 val c = row.getChildAt(i)
-                if (x >= c.left - dp(3) && x <= c.right + dp(3)) return c
+                if (x >= c.left - tol && x <= c.right + tol && y >= c.top - tol && y <= c.bottom + tol) return c
             }
             return null
         }
 
         fun pkgOf(v: View?): String? {
             if (v == null || v === arrow) return null
-            val idx = row.indexOfChild(v)
-            val offset = if (!onRight) 1 else 0 // chap tomonda strelka birinchi
-            return pkgs.getOrNull(idx - offset)
+            return slotPkgs.getOrNull(row.indexOfChild(v))
         }
 
         val longPress = Runnable {
@@ -535,7 +575,7 @@ class BubbleService : Service() {
                     startX = lp.x; startY = lp.y
                     moved = false
                     longFired = false
-                    pressedPkg = pkgOf(hit(e.x))
+                    pressedPkg = pkgOf(hit(e.x, e.y))
                     if (pressedPkg != null) row.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong() + 200L)
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -564,7 +604,7 @@ class BubbleService : Service() {
                             rebuildBar()
                         }
                     } else if (!longFired) {
-                        val v = hit(e.x)
+                        val v = hit(e.x, e.y)
                         when {
                             v == null -> Unit
                             v === arrow -> collapse()

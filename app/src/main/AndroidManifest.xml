@@ -18,6 +18,22 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- Standart Telefon, Xabarlar, brauzer va Kamera ilovalarini aniqlash -->
+        <intent><action android:name="android.intent.action.DIAL" /></intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="smsto" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_MESSAGING" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent><action android:name="android.media.action.IMAGE_CAPTURE" /></intent>
+        <intent><action android:name="android.media.action.STILL_IMAGE_CAMERA" /></intent>
     </queries>
 
     <application
@@ -63,7 +79,11 @@
                 android:value="floating_app_bubbles" />
         </service>
 
-        <!-- Boshqa ilova ichidan pufakcha qilish ishorasi (Maxsus imkoniyatlar xizmati) -->
+        <!-- DIQQAT: "Maxsus imkoniyatlar" (Accessibility) xizmati olib tashlandi.
+             Google Play Protect bunday ruxsat so'ragan, Play Store'dan tashqari o'rnatilgan ilovalarni
+             "maxfiy ma'lumot so'rashi mumkin" deb o'rnatishga yo'l qo'ymaydi.
+             EdgeGestureService.kt fayli saqlab qo'yilgan; kerak bo'lsa, quyidagi blokni qaytarish mumkin:
+        <!- - Boshqa ilova ichidan pufakcha qilish ishorasi (Maxsus imkoniyatlar xizmati) - ->
         <service
             android:name=".EdgeGestureService"
             android:exported="true"
@@ -76,5 +96,6 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/edge_gesture_service" />
         </service>
+        -->
     </application>
 </manifest>

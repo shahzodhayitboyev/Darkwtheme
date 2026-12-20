@@ -25,6 +25,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        BubbleService.ensureRunning(this)
+    }
+
     override fun onStop() {
         super.onStop()
         vm.onLeave()

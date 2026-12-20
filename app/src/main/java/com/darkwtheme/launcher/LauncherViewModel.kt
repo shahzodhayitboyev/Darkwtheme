@@ -19,6 +19,7 @@ import android.provider.Settings
 import android.util.Base64
 import android.app.WallpaperManager
 import android.widget.Toast
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -44,7 +45,7 @@ const val MAX_HOME_PAGES = 10
 /**
  * Bosh ekran katakchalariga ilovalarni joylaydi. Saqlangan joy to'g'ri va bo'sh bo'lsa saqlanadi,
  * aks holda ilova birinchi bo'sh katakka tushadi (kerak bo'lsa yangi sahifa ochiladi).
- * blocked — 0-sahifada soat egallagan kataklar.
+ * blocked — soat va vidjetlar egallagan kataklar (sahifa * 1000 + katak).
  */
 fun computeHomeLayout(
     favs: List<String>,
@@ -62,7 +63,7 @@ fun computeHomeLayout(
         val v = stored[pkg]
         val pg = if (v != null) v / PAGE_MUL else -1
         val sl = if (v != null) v % PAGE_MUL else -1
-        val ok = v != null && pg in 0 until MAX_HOME_PAGES && sl in 0 until perPage && !(pg == 0 && sl in blocked)
+        val ok = v != null && pg in 0 until MAX_HOME_PAGES && sl in 0 until perPage && v !in blocked
         if (ok && used.add(v!!)) {
             result[pkg] = v
             if (pg >= pages) pages = pg + 1
@@ -77,7 +78,7 @@ fun computeHomeLayout(
             if (pg >= pages) pages = pg + 1
             for (sl in 0 until perPage) {
                 val v = pg * PAGE_MUL + sl
-                if (pg == 0 && sl in blocked) continue
+                if (v in blocked) continue
                 if (used.add(v)) {
                     result[pkg] = v
                     placed = true
@@ -93,6 +94,7 @@ fun computeHomeLayout(
 enum class Screen { HOME, DRAWER, SETTINGS, HIDDEN, SECURITY }
 enum class CredType { PIN, PATTERN }
 
+@Immutable
 data class AppEntry(
     val label: String,
     val packageName: String,
@@ -101,7 +103,7 @@ data class AppEntry(
     val originalLabel: String = label,
     val customIcon: Boolean = false,
 ) {
-    val key: String get() = "$packageName/$activityName"
+    val key: String = "$packageName/$activityName"
 }
 
 class AuthRequest(val title: String, val onSuccess: () -> Unit)
@@ -139,8 +141,27 @@ class LauncherPrefs(context: Context) {
         set(v) = sp.edit().putBoolean("monochrome", v).apply()
 
     var showClock: Boolean
-        get() = sp.getBoolean("show_clock", true)
+        get() = sp.getBoolean("show_clock", false)
         set(v) = sp.edit().putBoolean("show_clock", v).apply()
+
+    /** Bosh sahifaga erkin joylangan vidjetlar: id -> sahifa * 1000 + qator */
+    var placedWidgets: Map<String, Int>
+        get() = sp.getString("placed_widgets", "").orEmpty().split(";").mapNotNull { e ->
+            val i = e.lastIndexOf(':')
+            val n = e.substring(i + 1).toIntOrNull()
+            if (i > 0 && n != null) e.substring(0, i) to n else null
+        }.toMap()
+        set(v) = sp.edit().putString("placed_widgets", v.entries.joinToString(";") { it.key + ":" + it.value }).apply()
+
+    /** Eski "guruh" vidjetlari erkin joylashga bir marta o'tkazilganmi. */
+    var widgetsMigrated: Boolean
+        get() = sp.getBoolean("widgets_migrated", false)
+        set(v) = sp.edit().putBoolean("widgets_migrated", v).apply()
+
+    /** Bosh ekrandagi yoqilgan vidjetlar (id lar ro'yxati) */
+    var widgets: List<String>
+        get() = sp.getString("widgets", "quote").orEmpty().split(",").filter { it.isNotEmpty() }
+        set(v) = sp.edit().putString("widgets", v.joinToString(",")).apply()
 
     var autoKeyboard: Boolean
         get() = sp.getBoolean("auto_keyboard", false)
@@ -290,6 +311,11 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     var showIcons by mutableStateOf(prefs.showIcons); private set
     var monochrome by mutableStateOf(prefs.monochrome); private set
     var showClock by mutableStateOf(prefs.showClock); private set
+    var widgets by mutableStateOf(prefs.widgets); private set
+    var placed by mutableStateOf(prefs.placedWidgets); private set
+    var swRunning by mutableStateOf(false); private set
+    var swStart by mutableStateOf(0L); private set
+    var swAccum by mutableStateOf(0L); private set
     var autoKeyboard by mutableStateOf(prefs.autoKeyboard); private set
     var clockStyle by mutableStateOf(prefs.clockStyle); private set
     var bgMode by mutableStateOf(prefs.bgMode); private set
@@ -329,6 +355,15 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             addDataScheme("package")
         }
         ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // Hamma vidjet alohida (erkin) bo'lishi uchun: soat bilan guruhlangan eskilarini bir marta o'tkazamiz
+        if (!prefs.widgetsMigrated) {
+            val loose = widgets.filter { it !in placed }
+            if (loose.isNotEmpty()) {
+                placed = placed + loose.associateWith { 900 }
+                prefs.placedWidgets = placed
+            }
+            prefs.widgetsMigrated = true
+        }
         refresh()
     }
 
@@ -586,6 +621,31 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     fun updateShowIcons(v: Boolean) { showIcons = v; prefs.showIcons = v }
     fun updateMonochrome(v: Boolean) { monochrome = v; prefs.monochrome = v }
     fun updateShowClock(v: Boolean) { showClock = v; prefs.showClock = v }
+    fun toggleWidget(id: String, on: Boolean) {
+        val l = widgets.filter { it != id } + if (on) listOf(id) else emptyList()
+        widgets = l
+        prefs.widgets = l
+        // Guruhga qo'shilsa yoki o'chirilsa, erkin joylashuvi bekor bo'ladi
+        if (id in placed) { placed = placed - id; prefs.placedWidgets = placed }
+    }
+    /** Vidjetni bosh sahifaga erkin joylaydi (aniq joyni bosh ekran o'zi topadi). */
+    fun placeWidget(id: String) {
+        val l = widgets.filter { it != id } + id
+        widgets = l
+        prefs.widgets = l
+        placed = placed + (id to 900)
+        prefs.placedWidgets = placed
+    }
+    fun updatePlaced(m: Map<String, Int>) {
+        if (m == placed) return
+        placed = m
+        prefs.placedWidgets = m
+    }
+    fun swToggle() {
+        val t = android.os.SystemClock.elapsedRealtime()
+        if (swRunning) { swAccum += t - swStart; swRunning = false } else { swStart = t; swRunning = true }
+    }
+    fun swReset() { swRunning = false; swAccum = 0L }
     fun updateClockStyle(v: Int) { clockStyle = v; prefs.clockStyle = v }
     fun updateClock24(v: Boolean) { clock24 = v; prefs.clock24 = v }
     fun updateAutoKeyboard(v: Boolean) { autoKeyboard = v; prefs.autoKeyboard = v }

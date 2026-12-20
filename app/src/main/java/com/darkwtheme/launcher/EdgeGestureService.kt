@@ -61,6 +61,8 @@ class EdgeGestureService : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         if (e == null || e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        // Pufakchalar tizim tomonidan o'chirib yuborilgan bo'lsa, qayta tiklaymiz
+        BubbleService.ensureRunning(this)
         val pkg = e.packageName?.toString() ?: return
         val cls = e.className?.toString() ?: return
 
