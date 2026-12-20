@@ -396,7 +396,11 @@ fun SecurityScreen(vm: LauncherViewModel) {
     DisposableEffect(Unit) { onDispose { vm.notice = null } }
 
     val start: (CredType) -> Unit = { type ->
-        if (vm.hasCredential) vm.requireAuth("Joriy qulfni kiriting") { setup = type } else setup = type
+        if (vm.hasCredential) {
+            vm.requireAuth("Joriy qulfni kiriting") { setup = type }
+        } else {
+            setup = type
+        }
     }
 
     Column(
@@ -485,7 +489,8 @@ private fun CredentialSetup(type: CredType, onDone: (String) -> Unit, onCancel: 
             fontWeight = FontWeight.Light,
         )
         Spacer(Modifier.height(6.dp))
-        Text(message ?: "Kamida 4 ta " + if (type == CredType.PIN) "raqam" else "nuqta", color = LightGray, fontSize = 13.sp)
+        val hint = if (type == CredType.PIN) "Kamida 4 ta raqam" else "Kamida 4 ta nuqta"
+        Text(message ?: hint, color = LightGray, fontSize = 13.sp)
         Spacer(Modifier.height(28.dp))
         if (type == CredType.PIN) {
             PinPad(resetKey = tick, onSubmit = handle)

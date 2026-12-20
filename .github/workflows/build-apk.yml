@@ -25,7 +25,22 @@ jobs:
           gradle-version: 8.9
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --console=plain 2>&1 | tee build.log
+
+      - name: Show compile errors (faqat xato qatorlari)
+        if: failure()
+        run: |
+          echo "=============== XATOLAR ==============="
+          grep -nE "^e: |What went wrong|error:" -A3 build.log | head -80 || true
+
+      - name: Upload full log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
