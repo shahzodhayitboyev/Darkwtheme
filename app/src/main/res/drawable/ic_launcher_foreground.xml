@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Nozik kulrang halqa -->
+    <path
+        android:pathData="M24,54a30,30 0,1 0,60 0a30,30 0,1 0,-60 0"
+        android:strokeColor="#888888"
+        android:strokeWidth="0.8"
+        android:fillColor="#00000000" />
+
+    <!-- Yarim oy -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48.41,32.72A22,22 0,1 0,75.28 59.59A20,20 0,0 1,48.41 32.72Z" />
+
+    <!-- Kichik yulduz -->
+    <path
+        android:fillColor="#B0B0B0"
+        android:pathData="M72,32L73,35L76,36L73,37L72,40L71,37L68,36L71,35Z" />
+</vector>
